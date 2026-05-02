@@ -1,0 +1,26 @@
+node_modules
+
+# Keep environment variables out of version control
+.env
+.env.local
+.env.*.local
+
+# Build artifacts
+dist
+*.tsbuildinfo
+
+# Generated Prisma client (re-created via `pnpm db:generate`)
+/generated/prisma
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor / OS noise
+.DS_Store
+.idea
+*.swp
+
+# Claude Code local session config
+.claude/settings.local.json

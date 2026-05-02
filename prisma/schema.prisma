@@ -1,0 +1,44 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum IdempotencyStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model IdempotencyKey {
+  id          String            @id @default(uuid())
+  key         String
+  method      String
+  route       String
+  requestHash String
+  status      IdempotencyStatus @default(PROCESSING)
+
+  responseStatus Int?
+  responseBody   Json?
+
+  lockedUntil DateTime?
+  expiresAt   DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([key, method, route])
+  @@index([expiresAt])
+  @@index([status])
+}
+
+model Order {
+  id        String   @id @default(uuid())
+  productId String
+  quantity  Int
+  amount    Int
+  createdAt DateTime @default(now())
+}

@@ -1,0 +1,346 @@
+### idempotency-api – REST Client demo
+###
+### Prereqs:
+###   - Docker Postgres running:   docker compose up -d
+###   - Migrations applied:        pnpm db:migrate
+###   - Server running:            pnpm dev   (http://localhost:3000)
+###
+### Use VS Code REST Client or JetBrains HTTP Client.
+### Each `###` block is one runnable request. Variables below are reused.
+
+@host = http://localhost:3000
+@orders = {{host}}/api/v1/orders
+
+### Static keys for deterministic walkthroughs (re-run the same key to see replays).
+@happyKey   = demo-happy-path-key
+@reuseKey   = demo-reuse-different-body-key
+@raceKey    = demo-race-key
+@expiredKey = demo-expired-key
+
+### A fresh key per "session" — handy when you want a clean slate without touching the DB.
+@freshKey = session-{{$timestamp}}
+
+###############################################################################
+# 1. Sanity check — health endpoint is NOT idempotency-protected
+###############################################################################
+
+### 1.1 Health check → 200 { status: "ok" }
+GET {{host}}/health
+
+###############################################################################
+# 2. Idempotency-Key header validation (POST /api/v1/orders)
+###############################################################################
+
+### 2.1 Missing Idempotency-Key → 400 IDEMPOTENCY_KEY_REQUIRED
+POST {{orders}}
+Content-Type: application/json
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+### 2.2 Key too short (< 8 chars) → 400 INVALID_IDEMPOTENCY_KEY
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: short
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+### 2.3 Key too long (> 255 chars) → 400 INVALID_IDEMPOTENCY_KEY
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+### 2.4 Body validation fails (negative quantity) → 400 VALIDATION_ERROR
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: validation-demo-key
+
+{
+  "productId": "sku-1",
+  "quantity": -1
+}
+
+###############################################################################
+# 3. Happy path — first request creates the order
+###############################################################################
+
+### 3.1 First POST with @happyKey → 201 Created
+###     Returns { id, productId, quantity, amount, createdAt }
+###     Side-effect: row inserted into IdempotencyKey with status=PROCESSING.
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{happyKey}}
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+### 3.2 Same key, SAME body → 409 REQUEST_ALREADY_PROCESSING
+###     The plugin currently never marks the record COMPLETED, so replays of
+###     finished requests still return 409 (see TODO in idempotency.plugin.ts).
+###     This is what production code does today.
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{happyKey}}
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+###############################################################################
+# 4. Same key, DIFFERENT body — request fingerprint mismatch
+###############################################################################
+
+### 4.1 Seed a request under @reuseKey
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{reuseKey}}
+
+{
+  "productId": "sku-A",
+  "quantity": 1
+}
+
+### 4.2 Reuse the key with a different payload
+###     → 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{reuseKey}}
+
+{
+  "productId": "sku-B",
+  "quantity": 99
+}
+
+### 4.3 Stable serialization — reordering JSON keys must NOT trip the mismatch.
+###     Re-using @reuseKey with the *same* fields in a different order should
+###     produce the same hash and behave like 4.1's replay (→ 409 REQUEST_ALREADY_PROCESSING).
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{reuseKey}}
+
+{
+  "quantity": 1,
+  "productId": "sku-A"
+}
+
+###############################################################################
+# 5. Distinct keys → distinct orders
+###############################################################################
+
+### 5.1 Same body, fresh key → new order is created (idempotency is per-key)
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{freshKey}}-a
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+### 5.2 Same body again, another fresh key → another new order
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{freshKey}}-b
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+###############################################################################
+# 6. Race conditions — fire two requests with the same key concurrently
+###############################################################################
+
+### 6.1 Open this request in two editor tabs and Send within ~50ms of each other.
+###     Expected: one returns 201, the other returns 409 with either
+###       - REQUEST_ALREADY_PROCESSING  (lost the in-memory race), or
+###       - IDEMPOTENCY_RACE_CONDITION   (lost the DB unique-index race).
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{raceKey}}
+
+{
+  "productId": "sku-race",
+  "quantity": 1
+}
+
+###############################################################################
+# 7. Replay of a COMPLETED record (manual seeding via psql)
+###############################################################################
+
+### The middleware doesn't write back COMPLETED today, so to demo a cached
+### replay you have to seed a row directly. From a separate terminal:
+###
+###   docker exec -it idempotency_postgres \
+###     psql -U app -d idempotency_demo -c "
+###       INSERT INTO \"IdempotencyKey\"
+###         (id, key, method, route, \"requestHash\", status,
+###          \"responseStatus\", \"responseBody\", \"expiresAt\", \"updatedAt\")
+###       VALUES
+###         (gen_random_uuid(),
+###          'demo-cached-key',
+###          'POST',
+###          '/api/v1/orders',
+###          'deadbeef',
+###          'COMPLETED',
+###          201,
+###          '{\"id\":\"order-cached\",\"productId\":\"sku-1\",\"quantity\":2}'::jsonb,
+###          NOW() + INTERVAL '1 hour',
+###          NOW());
+###     "
+###
+### Then send 7.1 below. Note: the body hash check ('deadbeef') will fail unless
+### you also send a body that hashes to 'deadbeef'. To demo a true cached replay,
+### insert with the real hash returned by stableStringify({productId,quantity}).
+
+### 7.1 Cached replay → returns the seeded responseStatus and responseBody
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: demo-cached-key
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+###############################################################################
+# 8. Expired record demo
+###############################################################################
+
+### Seed an EXPIRED row (expiresAt in the past), then re-POST to see the 409.
+###
+###   docker exec -it idempotency_postgres \
+###     psql -U app -d idempotency_demo -c "
+###       INSERT INTO \"IdempotencyKey\"
+###         (id, key, method, route, \"requestHash\", status,
+###          \"responseStatus\", \"responseBody\", \"expiresAt\", \"updatedAt\")
+###       VALUES
+###         (gen_random_uuid(),
+###          'demo-expired-key',
+###          'POST',
+###          '/api/v1/orders',
+###          'deadbeef',
+###          'COMPLETED',
+###          201,
+###          '{\"id\":\"old\"}'::jsonb,
+###          NOW() - INTERVAL '1 hour',
+###          NOW());
+###     "
+
+### 8.1 Re-POST against the expired record → 409 IDEMPOTENCY_KEY_EXPIRED
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: {{expiredKey}}
+
+{
+  "productId": "sku-1",
+  "quantity": 2
+}
+
+###############################################################################
+# 9. Stale-lock recovery
+###############################################################################
+
+### What "stale lock" means: a row stuck in PROCESSING with lockedUntil in the
+### past. Happens when a handler crashes or the process dies before onSend
+### fires (deploy mid-flight, OOM, killed worker, etc.). Without takeover,
+### every retry would 409 with REQUEST_ALREADY_PROCESSING for up to 24h
+### (until expiresAt). With takeover, the next matching retry takes the lock
+### and runs the handler again.
+###
+### Seed a stale PROCESSING row whose requestHash matches the body below.
+### The hash is sha256 of stableStringify({"productId":"prod_1","quantity":2}).
+###
+###   docker exec -it idempotency_postgres \
+###     psql -U app -d idempotency_demo -c "
+###       INSERT INTO \"IdempotencyKey\"
+###         (id, key, method, route, \"requestHash\", status,
+###          \"lockedUntil\", \"expiresAt\", \"updatedAt\")
+###       VALUES
+###         (gen_random_uuid(),
+###          'stale-lock-demo-key',
+###          'POST',
+###          '/api/v1/orders',
+###          '36ecd6752cca0fab0c64ae6964c03007797b6aaac546c1f827ba5fc563015b62',
+###          'PROCESSING',
+###          NOW() - INTERVAL '5 minutes',
+###          NOW() + INTERVAL '1 hour',
+###          NOW());
+###     "
+###
+### Inspect before:
+###   SELECT key, status, \"lockedUntil\" FROM \"IdempotencyKey\"
+###     WHERE key = 'stale-lock-demo-key';
+###   → status=PROCESSING, lockedUntil=5min ago
+
+### 9.1 Retry against the stale lock → 201 (handler ran via takeover)
+###     Watch the server log for: "took over stale idempotency lock"
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: stale-lock-demo-key
+
+{
+  "productId": "prod_1",
+  "quantity": 2
+}
+
+### Inspect after:
+###   SELECT key, status, "responseStatus", "lockedUntil" FROM "IdempotencyKey"
+###     WHERE key = 'stale-lock-demo-key';
+###   → status=COMPLETED, responseStatus=201, lockedUntil=NULL
+
+### 9.2 Counter-example: a FRESH lock (lockedUntil in the future) is NOT
+###     taken over. Seed first:
+###
+###   docker exec -it idempotency_postgres \
+###     psql -U app -d idempotency_demo -c "
+###       INSERT INTO \"IdempotencyKey\"
+###         (id, key, method, route, \"requestHash\", status,
+###          \"lockedUntil\", \"expiresAt\", \"updatedAt\")
+###       VALUES
+###         (gen_random_uuid(),
+###          'fresh-lock-demo-key',
+###          'POST',
+###          '/api/v1/orders',
+###          '36ecd6752cca0fab0c64ae6964c03007797b6aaac546c1f827ba5fc563015b62',
+###          'PROCESSING',
+###          NOW() + INTERVAL '1 minute',
+###          NOW() + INTERVAL '1 hour',
+###          NOW());
+###     "
+###
+### Then send 9.2 → expect 409 REQUEST_ALREADY_PROCESSING (lock still held).
+POST {{orders}}
+Content-Type: application/json
+Idempotency-Key: fresh-lock-demo-key
+
+{
+  "productId": "prod_1",
+  "quantity": 2
+}
+
+###############################################################################
+# 10. Cleanup helpers (run from a separate shell)
+###############################################################################
+
+### Wipe demo rows so you can re-run the walkthrough from scratch:
+###
+###   docker exec -it idempotency_postgres \
+###     psql -U app -d idempotency_demo -c '
+###       TRUNCATE "IdempotencyKey", "Order" RESTART IDENTITY;
+###     '
+###
+### Or via Prisma Studio:    pnpm db:studio
